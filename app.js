@@ -748,11 +748,18 @@ async function playMailChirp() {
 
 function downsample(input, fromRate) {
   const ratio = fromRate / RADIO_RATE;
+  if (!(ratio > 0)) return new Int16Array(0);
   const outLen = Math.floor(input.length / ratio);
   const out = new Int16Array(outLen);
   for (let i = 0; i < outLen; i++) {
-    const sample = input[Math.floor(i * ratio)] || 0;
-    const clipped = Math.max(-1, Math.min(1, sample));
+    const start = Math.floor(i * ratio);
+    let end = Math.floor((i + 1) * ratio);
+    if (end <= start) end = start + 1;
+    if (end > input.length) end = input.length;
+    let acc = 0;
+    for (let j = start; j < end; j++) acc += input[j] || 0;
+    const sample = acc / (end - start);
+    const clipped = sample < -1 ? -1 : sample > 1 ? 1 : sample;
     out[i] = clipped < 0 ? clipped * 0x8000 : clipped * 0x7fff;
   }
   return out;
@@ -775,7 +782,7 @@ async function startMic() {
   const audio = await ensureAudio();
   try {
     micStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: { echoCancellation: true, noiseSuppression: false, autoGainControl: true },
     });
   } catch {
     return;
@@ -838,7 +845,8 @@ async function playRx(b64) {
     src.connect(g);
     g.connect(audio.destination);
     const now = audio.currentTime;
-    if (nextPlayAt < now + 0.04) nextPlayAt = now + 0.04;
+    // 100 ms cushion. Only resync on a real underrun or a runaway queue.
+    if (nextPlayAt < now + 0.02 || nextPlayAt > now + 0.3) nextPlayAt = now + 0.1;
     src.start(nextPlayAt);
     nextPlayAt += buffer.duration;
     renderVu(Math.min(1, peak * 2.2), false);
@@ -1232,7 +1240,7 @@ if ("serviceWorker" in navigator) {
     location.reload();
   });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js?v=8").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=9").catch(() => {});
   });
 }
 
