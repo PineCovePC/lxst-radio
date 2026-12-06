@@ -194,12 +194,26 @@ input:focus { box-shadow: 0 0 0 1px rgb(126 201 154 / 0.45); }
 .vu i.on { background: var(--accent); }
 .vu i.on.hot { background: var(--tx); }
 
-.chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  overflow: visible;
+}
 .chips button {
-  height: 36px; flex-shrink: 0; border: 0; border-radius: 4px;
-  padding: 0 12px; background: var(--elevated); color: var(--muted);
-  font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 12px;
-  letter-spacing: 0.06em; text-transform: uppercase;
+  height: 36px;
+  flex: 1 1 7rem;
+  min-width: 0;
+  border: 0;
+  border-radius: 4px;
+  padding: 0 10px;
+  background: var(--elevated);
+  color: var(--muted);
+  font-family: "IBM Plex Mono", ui-monospace, monospace;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
 }
 .chips button.on { background: var(--fg); color: var(--bg); }
 

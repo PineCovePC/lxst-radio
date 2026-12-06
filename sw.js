@@ -1,5 +1,5 @@
-const CACHE = "lxst-radio-v9";
-const PRECACHE = ["index.html", "manifest.webmanifest", "styles.css?v=9", "core.js?v=9", "boot.js?v=9", "favicon.svg"];
+const CACHE = "lxst-radio-v10";
+const PRECACHE = ["index.html", "manifest.webmanifest", "styles.css?v=10", "core.js?v=10", "boot.js?v=10", "favicon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

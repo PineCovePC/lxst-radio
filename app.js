@@ -14,6 +14,9 @@ const BROKERS = [
 const RADIO_RATE = 8000;
 const FRAME_SAMPLES = 320;
 const STALE_MS = 22000;
+const CLIP_MS = 10000;
+const CLIP_MAX = RADIO_RATE * 10;
+const CHUNK_SAMPLES = 6000;
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 
@@ -678,6 +681,65 @@ function startMesh() {
   mesh.start();
 }
 
+const voiceIn = {};
+let recorded = new Int16Array(0);
+let clipTick = null;
+let clipStarted = 0;
+
+function b64ToInt16(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length - (binary.length % 2));
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
+
+function pruneVoice() {
+  const now = Date.now();
+  for (const key of Object.keys(voiceIn)) {
+    if (now - voiceIn[key].t > 8000) delete voiceIn[key];
+  }
+}
+
+function takeVoice(from, data) {
+  if (!data || typeof data.p !== "string" || typeof data.id !== "string") return;
+  const n = data.n | 0;
+  const i = data.i | 0;
+  if (n < 1 || n > 40 || i < 0 || i >= n) return;
+  const key = from + ":" + data.id;
+  let bag = voiceIn[key];
+  if (!bag) bag = voiceIn[key] = { n, parts: new Array(n), got: 0, t: Date.now() };
+  if (bag.parts[i]) return;
+  let samples;
+  try {
+    samples = b64ToInt16(data.p);
+  } catch {
+    return;
+  }
+  if (!samples.length) return;
+  bag.parts[i] = samples;
+  bag.got += 1;
+  upsertStation(from, { name: data.cs, talking: true, lastHeard: Date.now() });
+  if (bag.got < bag.n) return;
+  let total = 0;
+  for (const part of bag.parts) total += part ? part.length : 0;
+  const all = new Int16Array(total);
+  let offset = 0;
+  for (const part of bag.parts) {
+    if (!part) continue;
+    all.set(part, offset);
+    offset += part.length;
+  }
+  delete voiceIn[key];
+  void playClip(all);
+  const dur = Math.min(12000, (all.length / RADIO_RATE) * 1000 + 250);
+  $('[data-led="rx"]').classList.add("on");
+  if (rxTimer) clearTimeout(rxTimer);
+  rxTimer = setTimeout(() => {
+    $('[data-led="rx"]').classList.remove("on");
+    upsertStation(from, { talking: false });
+  }, dur);
+}
+
 function onMeshPacket(from, data) {
   if (data.to && data.to !== state.peerId) return;
   const muted = flag(from).mute;
@@ -690,6 +752,9 @@ function onMeshPacket(from, data) {
       if (rxTimer) clearTimeout(rxTimer);
       rxTimer = setTimeout(() => $('[data-led="rx"]').classList.remove("on"), 600);
     }
+  } else if (data.k === "v") {
+    if (muted) return;
+    takeVoice(from, data);
   } else if (data.k === "a") {
     if (muted) return;
     upsertStation(from, { talking: true, lastHeard: Date.now() });
@@ -778,6 +843,16 @@ function flushPcm() {
   }
 }
 
+function sendClip(samples) {
+  if (!samples || samples.length < 400) return;
+  const id = hex(crypto.getRandomValues(new Uint8Array(3)));
+  const n = Math.ceil(samples.length / CHUNK_SAMPLES);
+  for (let i = 0; i < n; i++) {
+    const slice = samples.subarray(i * CHUNK_SAMPLES, Math.min(samples.length, (i + 1) * CHUNK_SAMPLES));
+    sendPacket({ k: "v", id, i, n, cs: state.callsign, p: int16ToB64(slice) });
+  }
+}
+
 async function startMic() {
   const audio = await ensureAudio();
   try {
@@ -789,16 +864,22 @@ async function startMic() {
   }
   const src = audio.createMediaStreamSource(micStream);
   const proc = audio.createScriptProcessor(2048, 1, 1);
-  pendingPcm = new Int16Array(0);
+  recorded = new Int16Array(0);
   proc.onaudioprocess = (ev) => {
     if (!state.tx) return;
+    const room = CLIP_MAX - recorded.length;
+    if (room <= 0) {
+      finishTx();
+      return;
+    }
     const ch = ev.inputBuffer.getChannelData(0);
     const down = downsample(ch, audio.sampleRate);
-    const merged = new Int16Array(pendingPcm.length + down.length);
-    merged.set(pendingPcm);
-    merged.set(down, pendingPcm.length);
-    pendingPcm = merged;
-    flushPcm();
+    const take = down.length > room ? down.subarray(0, room) : down;
+    const merged = new Int16Array(recorded.length + take.length);
+    merged.set(recorded);
+    merged.set(take, recorded.length);
+    recorded = merged;
+    if (recorded.length >= CLIP_MAX) finishTx();
   };
   src.connect(proc);
   const silent = audio.createGain();
@@ -853,17 +934,51 @@ async function playRx(b64) {
   } catch {}
 }
 
+async function playClip(samples) {
+  try {
+    if (!samples || !samples.length) return;
+    const audio = await ensureAudio();
+    const pcm = new Float32Array(samples.length);
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = samples[i] < 0 ? samples[i] / 0x8000 : samples[i] / 0x7fff;
+      pcm[i] = v;
+      peak = Math.max(peak, Math.abs(v));
+    }
+    if (peak < 0.02) return;
+    const buffer = audio.createBuffer(1, pcm.length, RADIO_RATE);
+    buffer.copyToChannel(pcm, 0);
+    const src = audio.createBufferSource();
+    const g = audio.createGain();
+    g.gain.value = state.vol;
+    src.buffer = buffer;
+    src.connect(g);
+    g.connect(audio.destination);
+    src.start();
+    renderVu(Math.min(1, peak * 2.2), false);
+  } catch {}
+}
+
 async function startTx() {
+  if (state.tx) return;
   await ensureAudio();
   stopTone();
+  recorded = new Int16Array(0);
   state.tx = true;
+  clipStarted = Date.now();
   $("#ptt").classList.add("hot");
-  $("#ptt-cap").textContent = state.latch ? "Latch" : "Live";
-  $(".ptt .ptt-k").textContent = "TX";
+  $("#ptt-cap").textContent = "10.0";
+  $(".ptt .ptt-k").textContent = "REC";
   renderLcd();
   renderBars(4);
   sendPacket({ k: "ptt", on: true, cs: state.callsign });
   void startMic();
+  clearInterval(clipTick);
+  clipTick = setInterval(() => {
+    const left = Math.max(0, (CLIP_MS - (Date.now() - clipStarted)) / 1000);
+    $("#ptt-cap").textContent = left.toFixed(1);
+    if (left <= 0) finishTx();
+  }, 100);
   let t = 0;
   clearInterval(vuTimer);
   vuTimer = setInterval(() => {
@@ -871,19 +986,33 @@ async function startTx() {
     renderVu(0.35 + Math.abs(Math.sin(t / 4)) * 0.55, true);
   }, 80);
 }
-function stopTx() {
+function finishTx() {
+  if (!state.tx) return;
+  state.tx = false;
+  clearInterval(clipTick);
+  clipTick = null;
+  clearInterval(vuTimer);
   stopTone();
   stopMic();
-  if (state.tx) sendPacket({ k: "ptt", on: false, cs: state.callsign });
-  state.tx = false;
+  const samples = recorded;
+  recorded = new Int16Array(0);
+  if (state.latch) {
+    state.latch = false;
+    $("#latch").classList.remove("on");
+    $("#latch").textContent = "Latch PTT";
+  }
   $("#ptt").classList.remove("hot");
   $("#ptt-cap").textContent = "Hold";
   $(".ptt .ptt-k").textContent = "PTT";
-  clearInterval(vuTimer);
   renderVu(0, false);
   renderLcd();
   renderBars(state.meshUp ? Math.min(4, 1 + state.stations.length) : 0);
   renderHeader();
+  sendPacket({ k: "ptt", on: false, cs: state.callsign });
+  sendClip(samples);
+}
+function stopTx() {
+  finishTx();
 }
 
 function resizeRadar() {
@@ -974,7 +1103,14 @@ function drawNode(ctx, x, y, color, pulse, label, selected, muted, mail) {
   ctx.beginPath();
   ctx.arc(x, y, selected ? 7 : 5.5, 0, Math.PI * 2);
   ctx.fillStyle = color;
-  ctx.fill();
+  if (pulse) {
+    ctx.save();
+    ctx.globalAlpha = 0.28 + 0.72 * Math.abs(Math.sin(Date.now() / 140));
+    ctx.fill();
+    ctx.restore();
+  } else {
+    ctx.fill();
+  }
   if (mail) {
     ctx.save();
     ctx.globalAlpha = 0.55 + 0.45 * Math.abs(Math.sin(Date.now() / 220));
@@ -1045,6 +1181,7 @@ async function main() {
     if (document.hidden) return;
     if (mesh && (!mesh.connected() || mesh.stale())) mesh.kick();
     if (state.meshUp || (mesh && mesh.connected())) announce();
+    pruneVoice();
     const now = Date.now();
     for (const s of [...state.stations]) {
       if (now - s.lastHeard > STALE_MS) dropStation(s.id);
@@ -1054,7 +1191,7 @@ async function main() {
   function refreshRoom() {
     if (!state.onboarded || document.hidden) return;
     void ensureAudio();
-    if (mesh) mesh.kick();
+    if (mesh && (!mesh.connected() || mesh.stale())) mesh.kick();
     announce();
     setTimeout(announce, 400);
     setTimeout(announce, 1400);
@@ -1240,7 +1377,7 @@ if ("serviceWorker" in navigator) {
     location.reload();
   });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js?v=9").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=10").catch(() => {});
   });
 }
 
