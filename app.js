@@ -424,6 +424,7 @@ function upsertStation(id, patch) {
   renderLcd();
   if (state.tab === "mesh") renderMesh();
   if (state.tab === "chat") renderChat();
+  flushOutbox();
 }
 function dropStation(id) {
   state.stations = state.stations.filter((s) => s.id !== id);
@@ -648,9 +649,62 @@ function pushMsg(id, msg) {
   if (state.tab === "chat") renderChat();
 }
 
+const OUTBOX_KEY = "lxst.outbox.v1";
+const SEEN_KEY = "lxst.seen.v1";
+let outbox = loadJson(OUTBOX_KEY, []);
+let seenLx = new Set(loadJson(SEEN_KEY, []));
+
+function saveOutbox() {
+  localStorage.setItem(OUTBOX_KEY, JSON.stringify(outbox.slice(-80)));
+}
+function rememberLx(id) {
+  seenLx.add(id);
+  const arr = [...seenLx].slice(-300);
+  seenLx = new Set(arr);
+  localStorage.setItem(SEEN_KEY, JSON.stringify(arr));
+}
+function livePeer(ident) {
+  if (!ident) return null;
+  return (
+    state.stations.find((st) => st.hash && st.hash === ident) ||
+    station(ident) ||
+    null
+  );
+}
+function flushOutbox() {
+  if (!mesh || !mesh.connected()) return;
+  const now = Date.now();
+  let dirty = false;
+  for (const item of outbox) {
+    const peer = livePeer(item.ident);
+    if (!peer) continue;
+    if (item.sentAt && now - item.sentAt < 2500) continue;
+    item.sentAt = now;
+    dirty = true;
+    mesh.send({ k: "lx", id: item.id, m: item.text, cs: state.callsign, to: peer.id });
+  }
+  if (dirty) saveOutbox();
+}
+function queueChat(peerId, text) {
+  const st = station(peerId);
+  const ident = (st && st.hash) || peerId;
+  const id = hex(crypto.getRandomValues(new Uint8Array(4)));
+  outbox.push({ id, ident, text: text.slice(0, 240), t: Date.now() });
+  saveOutbox();
+  flushOutbox();
+}
+function ackChat(id) {
+  const next = outbox.filter((item) => item.id !== id);
+  if (next.length === outbox.length) return;
+  outbox = next;
+  saveOutbox();
+}
+
 function sendPacket(packet) {
-  const to = state.directed || (packet.k === "lx" ? state.chatPeer : state.selected);
-  if (to && packet.k !== "ann") packet.to = to;
+  if (!packet.to) {
+    const to = state.directed || (packet.k === "lx" ? state.chatPeer : state.selected);
+    if (to && packet.k !== "ann") packet.to = to;
+  }
   mesh && mesh.send(packet);
 }
 
@@ -672,7 +726,10 @@ function startMesh() {
       state.meshUp = up;
       renderLcd();
       renderBars(up ? Math.min(4, 1 + state.stations.length) : 0);
-      if (up) announce();
+      if (up) {
+        announce();
+        flushOutbox();
+      }
       if (state.tab === "mesh") renderMesh();
     },
     onLeave: (from) => dropStation(from),
@@ -765,8 +822,15 @@ function onMeshPacket(from, data) {
       $('[data-led="rx"]').classList.remove("on");
       upsertStation(from, { talking: false });
     }, 420);
+  } else if (data.k === "ok") {
+    if (data.id) ackChat(data.id);
   } else if (data.k === "lx") {
     upsertStation(from, { name: data.cs, lastHeard: Date.now() });
+    if (data.id) {
+      mesh && mesh.send({ k: "ok", id: data.id, to: from });
+      if (seenLx.has(data.id)) return;
+      rememberLx(data.id);
+    }
     pushMsg(from, { from: "them", text: data.m, t: Date.now() });
     const st = station(from);
     if (st) st.mailUntil = Date.now() + 12000;
@@ -1181,6 +1245,7 @@ async function main() {
     if (document.hidden) return;
     if (mesh && (!mesh.connected() || mesh.stale())) mesh.kick();
     if (state.meshUp || (mesh && mesh.connected())) announce();
+    flushOutbox();
     pruneVoice();
     const now = Date.now();
     for (const s of [...state.stations]) {
@@ -1288,7 +1353,7 @@ async function main() {
     if (!text || !state.chatPeer) return;
     $("#chat-in").value = "";
     pushMsg(state.chatPeer, { from: "me", text, t: Date.now() });
-    sendPacket({ k: "lx", m: text.slice(0, 240), cs: state.callsign, to: state.chatPeer });
+    queueChat(state.chatPeer, text);
   });
   $("#burst-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -1377,7 +1442,7 @@ if ("serviceWorker" in navigator) {
     location.reload();
   });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js?v=10").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=11").catch(() => {});
   });
 }
 
