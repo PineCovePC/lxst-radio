@@ -42,6 +42,7 @@ const state = {
   chatPeer: null,
   meshUp: false,
   channelMeta: {},
+  pk: "",
 };
 
 let actx,
@@ -67,6 +68,13 @@ function hashNum(s, salt = 0) {
 }
 function angleFor(id) {
   return hashNum(id, 9) * Math.PI * 2;
+}
+function blipAt(id, cx, cy, radius) {
+  const a = -Math.PI / 2 + angleFor(id);
+  const outer = Math.max(36, radius - 26);
+  const inner = Math.min(outer - 8, radius * 0.46);
+  const dist = inner + (outer - inner) * hashNum(id + "r", 3);
+  return { x: cx + Math.cos(a) * dist, y: cy + Math.sin(a) * dist };
 }
 async function sha16(text) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
@@ -356,9 +364,150 @@ function sessionId() {
   return s;
 }
 
+const SEAL_KEY = "lxst.ecdh.v1";
+let ecdhPriv = null;
+const pairCache = new Map();
+const knownPk = {};
+const peerIdent = {};
+let heldVoice = [];
+let channelOut = [];
+
+function b64urlToBytes(str) {
+  const pad = "=".repeat((4 - (str.length % 4)) % 4);
+  const b64 = str.replace(/-/g, "+").replace(/_/g, "/") + pad;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function bytesToB64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
+}
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function rawPubFromJwk(jwk) {
+  const x = b64urlToBytes(jwk.x);
+  const y = b64urlToBytes(jwk.y);
+  const raw = new Uint8Array(65);
+  raw[0] = 4;
+  raw.set(x, 1);
+  raw.set(y, 33);
+  return raw;
+}
+async function bootKeys(force) {
+  if (force) {
+    localStorage.removeItem(SEAL_KEY);
+    ecdhPriv = null;
+    pairCache.clear();
+  }
+  let saved = force ? null : loadJson(SEAL_KEY, null);
+  if (saved && saved.jwk && saved.jwk.d) {
+    ecdhPriv = await crypto.subtle.importKey("jwk", saved.jwk, { name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+  } else {
+    const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    ecdhPriv = pair.privateKey;
+    saved = { jwk: await crypto.subtle.exportKey("jwk", ecdhPriv) };
+    localStorage.setItem(SEAL_KEY, JSON.stringify(saved));
+  }
+  state.pk = bytesToB64(rawPubFromJwk(saved.jwk));
+}
+async function aesKey(material) {
+  const digest = await crypto.subtle.digest("SHA-256", material);
+  return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+async function pairKey(theirHash, theirPkB64) {
+  const hit = pairCache.get(theirHash);
+  if (hit && hit.pk === theirPkB64) return hit.key;
+  const pub = await crypto.subtle.importKey("raw", b64ToBytes(theirPkB64), { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits({ name: "ECDH", public: pub }, ecdhPriv, 256));
+  const label = new TextEncoder().encode([state.hash, theirHash].sort().join(":"));
+  const mix = new Uint8Array(bits.length + label.length);
+  mix.set(bits, 0);
+  mix.set(label, bits.length);
+  const key = await aesKey(mix);
+  pairCache.set(theirHash, { pk: theirPkB64, key });
+  return key;
+}
+async function roomKey() {
+  return aesKey(new TextEncoder().encode("lxst:room:v1:" + meta().room));
+}
+async function sealBytes(key, bytes) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, bytes));
+  const out = new Uint8Array(iv.length + ct.length);
+  out.set(iv, 0);
+  out.set(ct, iv.length);
+  return bytesToB64(out);
+}
+async function openBytes(key, packed) {
+  const raw = b64ToBytes(packed);
+  const iv = raw.slice(0, 12);
+  const ct = raw.slice(12);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct));
+}
+function pcmFromBytes(bytes) {
+  const even = bytes.byteLength - (bytes.byteLength % 2);
+  const copy = bytes.slice(0, even);
+  return new Int16Array(copy.buffer, copy.byteOffset, even / 2);
+}
+async function emitClip(samples, key, to) {
+  const id = hex(crypto.getRandomValues(new Uint8Array(3)));
+  const n = Math.ceil(samples.length / CHUNK_SAMPLES);
+  for (let i = 0; i < n; i++) {
+    const slice = samples.subarray(i * CHUNK_SAMPLES, Math.min(samples.length, (i + 1) * CHUNK_SAMPLES));
+    const bytes = new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength);
+    const packet = { k: "v", id, i, n, e: 1, cs: state.callsign, p: await sealBytes(key, bytes) };
+    if (to) packet.to = to;
+    mesh && mesh.send(packet);
+  }
+}
+async function flushHeldVoice() {
+  if (!heldVoice.length || !mesh || !mesh.connected()) return;
+  const pending = heldVoice;
+  heldVoice = [];
+  for (const item of pending) {
+    const live = livePeer(item.ident);
+    const pk = knownPk[item.ident] || (live && live.pk);
+    if (!live || !pk) {
+      heldVoice.push(item);
+      continue;
+    }
+    try {
+      await emitClip(item.samples, await pairKey(live.hash || item.ident, pk), live.id);
+    } catch {
+      heldVoice.push(item);
+    }
+  }
+}
+async function flushChannel() {
+  if (!mesh || !mesh.connected() || !channelOut.length) return;
+  const batch = channelOut;
+  channelOut = [];
+  try {
+    const key = await roomKey();
+    for (const item of batch) {
+      const n = await sealBytes(key, new TextEncoder().encode(item.text));
+      mesh.send({ k: "lx", e: 1, n, ih: state.hash, cs: state.callsign });
+    }
+  } catch {
+    channelOut = batch.concat(channelOut);
+  }
+}
+function queueChannel(text) {
+  channelOut.push({ text: text.slice(0, 240) });
+  void flushChannel();
+}
+
 async function bootIdentity() {
   let persisted = loadJson(KEY, null);
-  if (!persisted || !persisted.seed) {
+  const fresh = !persisted || !persisted.seed;
+  if (fresh) {
     const seed = hex(crypto.getRandomValues(new Uint8Array(16)));
     persisted = { seed, callsign: "", onboarded: false, channelId: "calling", vol: 0.88 };
   }
@@ -381,6 +530,7 @@ async function bootIdentity() {
       freq: freqFrom(destHash),
     };
   }
+  await bootKeys(fresh);
   state.ready = true;
 }
 
@@ -411,6 +561,7 @@ function upsertStation(id, patch) {
     id,
     name: (patch.name || (existing && existing.name) || id.slice(0, 8)).slice(0, 16),
     hash: patch.hash || (existing && existing.hash) || "",
+    pk: patch.pk || (existing && existing.pk) || "",
     talking: patch.talking !== undefined ? patch.talking : existing ? existing.talking : false,
     lastHeard: patch.lastHeard || Date.now(),
     mailUntil: patch.mailUntil !== undefined ? patch.mailUntil : existing ? existing.mailUntil : 0,
@@ -425,6 +576,7 @@ function upsertStation(id, patch) {
   if (state.tab === "mesh") renderMesh();
   if (state.tab === "chat") renderChat();
   flushOutbox();
+  void flushHeldVoice();
 }
 function dropStation(id) {
   state.stations = state.stations.filter((s) => s.id !== id);
@@ -526,30 +678,37 @@ function renderMesh() {
 }
 
 function renderThreads() {
-  const contacts = state.stations.map((s) => {
-    const thread = state.chats[s.id];
+  const rows = new Map();
+  for (const [key, thread] of Object.entries(state.chats)) {
+    const live = livePeer(key);
     const last = thread && thread.msgs && thread.msgs[thread.msgs.length - 1];
-    return {
-      id: s.id,
-      name: s.name,
+    rows.set(key, {
+      key,
+      name: (live && live.name) || thread.name || key.slice(0, 8),
       last,
       unread: (thread && thread.unread) || 0,
       t: last ? last.t : 0,
-      mute: flag(s.id).mute,
-    };
-  });
-  contacts.sort((a, b) => b.t - a.t || a.name.localeCompare(b.name));
+      mute: live ? flag(live.id).mute : false,
+      off: !live,
+    });
+  }
+  for (const st of state.stations) {
+    const key = st.hash || st.id;
+    if (rows.has(key)) continue;
+    rows.set(key, { key, name: st.name, last: null, unread: 0, t: 0, mute: flag(st.id).mute, off: false });
+  }
+  const contacts = [...rows.values()].sort((a, b) => b.t - a.t || a.name.localeCompare(b.name));
   if (!contacts.length) {
     $("#thread-list").innerHTML =
-      `<li><div class="card muted">Quiet net. A live station on this channel will show up here.</div></li>`;
+      `<li><div class="card muted">Quiet net. Threads stay here after a station leaves.</div></li>`;
     return;
   }
   $("#thread-list").innerHTML = contacts
     .map(
       (r) => `<li>
-        <button type="button" class="row" data-open="${r.id}">
-          <strong>${escapeHtml(r.name)}${r.mute ? " 🔇" : ""}</strong>
-          <span class="preview">${escapeHtml((r.last && r.last.text) || "No traffic yet")}</span>
+        <button type="button" class="row" data-open="${r.key}">
+          <strong>${escapeHtml(r.name)}${r.mute ? " 🔇" : ""}${r.off ? " · off" : ""}</strong>
+          <span class="preview">${escapeHtml((r.last && r.last.text) || (r.off ? "Held until they are back" : "No traffic yet"))}</span>
         </button>
         ${r.unread ? `<span class="unread">${r.unread}</span>` : ""}
       </li>`,
@@ -574,16 +733,18 @@ function renderMsgs() {
 }
 
 function renderChat() {
-  if (state.chatPeer && station(state.chatPeer)) {
-    const st = station(state.chatPeer);
+  const thread = state.chatPeer ? state.chats[state.chatPeer] : null;
+  if (state.chatPeer && thread) {
+    const st = livePeer(state.chatPeer);
+    const name = (st && st.name) || thread.name || "Station";
     $("#chat-home").hidden = true;
     $("#chat-room").hidden = false;
-    $("#chat-title").textContent = st.name + (flag(st.id).mute ? " 🔇" : "");
-    $("#chat-sub").textContent = pretty(st.hash);
-    $("#chat-in").placeholder = "Message " + st.name;
+    $("#chat-title").textContent = name + (st && flag(st.id).mute ? " 🔇" : "");
+    $("#chat-sub").textContent = st ? pretty(st.hash) : "Held until they are back";
+    $("#chat-in").placeholder = "Message " + name;
     renderMsgs();
   } else {
-    state.chatPeer = state.chatPeer && station(state.chatPeer) ? state.chatPeer : null;
+    state.chatPeer = null;
     $("#chat-home").hidden = false;
     $("#chat-room").hidden = true;
     renderThreads();
@@ -628,21 +789,28 @@ function select(id) {
 }
 
 function openChat(id) {
-  const st = station(id);
-  if (!st) return;
-  if (!state.chats[id]) state.chats[id] = { unread: 0, msgs: [] };
-  state.chats[id].unread = 0;
-  const stn = station(id);
-  if (stn) stn.mailUntil = 0;
+  const st = station(id) || livePeer(id);
+  const key = (st && st.hash) || id;
+  const prior = state.chats[key] || (st && state.chats[st.id]) || { unread: 0, msgs: [], name: "", hash: key };
+  if (st && st.id !== key && state.chats[st.id]) {
+    prior.msgs = [...(state.chats[st.id].msgs || []), ...(prior.msgs || [])].slice(-80);
+    delete state.chats[st.id];
+  }
+  prior.unread = 0;
+  prior.name = (st && st.name) || prior.name || "Station";
+  prior.hash = key;
+  state.chats[key] = prior;
+  if (st) st.mailUntil = 0;
   localStorage.setItem(CHAT_KEY, JSON.stringify(state.chats));
-  state.chatPeer = id;
-  state.selected = id;
+  state.chatPeer = key;
+  if (st) state.selected = st.id;
   setTab("chat");
 }
 
-function pushMsg(id, msg) {
-  if (!state.chats[id]) state.chats[id] = { unread: 0, msgs: [] };
+function pushMsg(id, msg, name) {
+  if (!state.chats[id]) state.chats[id] = { unread: 0, msgs: [], name: name || "", hash: id };
   const thread = state.chats[id];
+  if (name) thread.name = name;
   if (msg.from === "them" && state.chatPeer !== id) thread.unread += 1;
   thread.msgs = [...thread.msgs, msg].slice(-80);
   localStorage.setItem(CHAT_KEY, JSON.stringify(state.chats));
@@ -671,19 +839,30 @@ function livePeer(ident) {
     null
   );
 }
-function flushOutbox() {
-  if (!mesh || !mesh.connected()) return;
-  const now = Date.now();
-  let dirty = false;
-  for (const item of outbox) {
-    const peer = livePeer(item.ident);
-    if (!peer) continue;
-    if (item.sentAt && now - item.sentAt < 2500) continue;
-    item.sentAt = now;
-    dirty = true;
-    mesh.send({ k: "lx", id: item.id, m: item.text, cs: state.callsign, to: peer.id });
+let flushing = false;
+async function flushOutbox() {
+  if (flushing || !mesh || !mesh.connected() || !state.pk) return;
+  flushing = true;
+  try {
+    const now = Date.now();
+    let dirty = false;
+    for (const item of outbox) {
+      const peer = livePeer(item.ident);
+      const pk = knownPk[item.ident] || (peer && peer.pk);
+      if (!peer || !pk) continue;
+      if (item.sentAt && now - item.sentAt < 2500) continue;
+      try {
+        const n = await sealBytes(await pairKey(peer.hash || item.ident, pk), new TextEncoder().encode(item.text));
+        item.sentAt = now;
+        dirty = true;
+        mesh.send({ k: "lx", id: item.id, e: 1, n, ih: state.hash, cs: state.callsign, to: peer.id });
+      } catch {}
+    }
+    if (dirty) saveOutbox();
+    void flushChannel();
+  } finally {
+    flushing = false;
   }
-  if (dirty) saveOutbox();
 }
 function queueChat(peerId, text) {
   const st = station(peerId);
@@ -709,7 +888,7 @@ function sendPacket(packet) {
 }
 
 function announce() {
-  sendPacket({ k: "ann", cs: state.callsign, ih: state.hash, dh: state.dest });
+  sendPacket({ k: "ann", cs: state.callsign, ih: state.hash, dh: state.dest, pk: state.pk });
 }
 
 function startMesh() {
@@ -757,22 +936,31 @@ function pruneVoice() {
   }
 }
 
-function takeVoice(from, data) {
-  if (!data || typeof data.p !== "string" || typeof data.id !== "string") return;
+async function takeVoice(from, data) {
+  if (!data || data.e !== 1 || typeof data.p !== "string" || typeof data.id !== "string") return;
   const n = data.n | 0;
   const i = data.i | 0;
   if (n < 1 || n > 40 || i < 0 || i >= n) return;
-  const key = from + ":" + data.id;
-  let bag = voiceIn[key];
-  if (!bag) bag = voiceIn[key] = { n, parts: new Array(n), got: 0, t: Date.now() };
-  if (bag.parts[i]) return;
   let samples;
   try {
-    samples = b64ToInt16(data.p);
+    let key;
+    if (data.to) {
+      const ident = peerIdent[from] || (station(from) && station(from).hash);
+      const pk = (ident && knownPk[ident]) || (station(from) && station(from).pk);
+      if (!ident || !pk) return;
+      key = await pairKey(ident, pk);
+    } else {
+      key = await roomKey();
+    }
+    samples = pcmFromBytes(await openBytes(key, data.p));
   } catch {
     return;
   }
   if (!samples.length) return;
+  const vkey = from + ":" + data.id;
+  let bag = voiceIn[vkey];
+  if (!bag) bag = voiceIn[vkey] = { n, parts: new Array(n), got: 0, t: Date.now() };
+  if (bag.parts[i]) return;
   bag.parts[i] = samples;
   bag.got += 1;
   upsertStation(from, { name: data.cs, talking: true, lastHeard: Date.now() });
@@ -786,7 +974,7 @@ function takeVoice(from, data) {
     all.set(part, offset);
     offset += part.length;
   }
-  delete voiceIn[key];
+  delete voiceIn[vkey];
   void playClip(all);
   const dur = Math.min(12000, (all.length / RADIO_RATE) * 1000 + 250);
   $('[data-led="rx"]').classList.add("on");
@@ -801,7 +989,11 @@ function onMeshPacket(from, data) {
   if (data.to && data.to !== state.peerId) return;
   const muted = flag(from).mute;
   if (data.k === "ann") {
-    upsertStation(from, { name: data.cs, hash: data.ih, lastHeard: Date.now() });
+    if (data.ih && data.pk) {
+      knownPk[data.ih] = data.pk;
+      peerIdent[from] = data.ih;
+    }
+    upsertStation(from, { name: data.cs, hash: data.ih, pk: data.pk, lastHeard: Date.now() });
   } else if (data.k === "ptt") {
     upsertStation(from, { name: data.cs, talking: data.on, lastHeard: Date.now() });
     if (data.on && !muted) {
@@ -811,7 +1003,7 @@ function onMeshPacket(from, data) {
     }
   } else if (data.k === "v") {
     if (muted) return;
-    takeVoice(from, data);
+    void takeVoice(from, data);
   } else if (data.k === "a") {
     if (muted) return;
     upsertStation(from, { talking: true, lastHeard: Date.now() });
@@ -825,17 +1017,36 @@ function onMeshPacket(from, data) {
   } else if (data.k === "ok") {
     if (data.id) ackChat(data.id);
   } else if (data.k === "lx") {
-    upsertStation(from, { name: data.cs, lastHeard: Date.now() });
-    if (data.id) {
-      mesh && mesh.send({ k: "ok", id: data.id, to: from });
-      if (seenLx.has(data.id)) return;
-      rememberLx(data.id);
-    }
-    pushMsg(from, { from: "them", text: data.m, t: Date.now() });
-    const st = station(from);
-    if (st) st.mailUntil = Date.now() + 12000;
-    if (!muted) void playMailChirp();
+    void ingestChat(from, data);
   }
+}
+
+async function ingestChat(from, data) {
+  upsertStation(from, { name: data.cs, hash: data.ih, lastHeard: Date.now() });
+  if (!data.e || !data.n) return;
+  let text = "";
+  try {
+    if (data.to) {
+      const ident = data.ih || peerIdent[from] || (station(from) && station(from).hash);
+      const pk = (ident && knownPk[ident]) || (station(from) && station(from).pk);
+      if (!ident || !pk) return;
+      text = new TextDecoder().decode(await openBytes(await pairKey(ident, pk), data.n));
+    } else {
+      text = new TextDecoder().decode(await openBytes(await roomKey(), data.n));
+    }
+  } catch {
+    return;
+  }
+  if (data.to && data.id) {
+    mesh && mesh.send({ k: "ok", id: data.id, to: from });
+    if (seenLx.has(data.id)) return;
+    rememberLx(data.id);
+  }
+  const ident = data.ih || peerIdent[from] || from;
+  pushMsg(ident, { from: "them", text, t: Date.now() }, data.cs);
+  const st = station(from);
+  if (st) st.mailUntil = Date.now() + 12000;
+  if (!flag(from).mute) void playMailChirp();
 }
 
 async function ensureAudio() {
@@ -907,14 +1118,29 @@ function flushPcm() {
   }
 }
 
-function sendClip(samples) {
+async function sendClip(samples) {
   if (!samples || samples.length < 400) return;
-  const id = hex(crypto.getRandomValues(new Uint8Array(3)));
-  const n = Math.ceil(samples.length / CHUNK_SAMPLES);
-  for (let i = 0; i < n; i++) {
-    const slice = samples.subarray(i * CHUNK_SAMPLES, Math.min(samples.length, (i + 1) * CHUNK_SAMPLES));
-    sendPacket({ k: "v", id, i, n, cs: state.callsign, p: int16ToB64(slice) });
+  const toId = state.directed || state.selected;
+  if (toId) {
+    const st = station(toId);
+    const ident = (st && st.hash) || peerIdent[toId] || toId;
+    const pk = (st && st.pk) || knownPk[ident];
+    const live = livePeer(ident);
+    if (!pk || !live) {
+      heldVoice = heldVoice.filter((v) => v.ident !== ident);
+      heldVoice.push({ ident, samples, t: Date.now() });
+      return;
+    }
+    try {
+      await emitClip(samples, await pairKey(live.hash || ident, pk), live.id);
+    } catch {
+      heldVoice.push({ ident, samples, t: Date.now() });
+    }
+    return;
   }
+  try {
+    await emitClip(samples, await roomKey(), null);
+  } catch {}
 }
 
 async function startMic() {
@@ -1129,9 +1355,8 @@ function drawRadar() {
   ctx.restore();
 
   const hits = state.stations.map((s) => {
-    const a = -Math.PI / 2 + angleFor(s.id);
-    const r = radius * (0.78 + angleFor(s.id + "r") * 0.18);
-    return { s, x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+    const at = blipAt(s.id, cx, cy, radius);
+    return { s, x: at.x, y: at.y };
   });
   state.hits = hits;
   for (const p of hits) {
@@ -1360,7 +1585,7 @@ async function main() {
     const text = $("#burst-in").value.trim();
     if (!text) return;
     $("#burst-in").value = "";
-    sendPacket({ k: "lx", m: text.slice(0, 240), cs: state.callsign });
+    queueChannel(text);
   });
   $("#btn-share").addEventListener("click", async () => {
     const url = location.href;
@@ -1442,7 +1667,7 @@ if ("serviceWorker" in navigator) {
     location.reload();
   });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js?v=11").catch(() => {});
+    navigator.serviceWorker.register("./sw.js?v=12").catch(() => {});
   });
 }
 
